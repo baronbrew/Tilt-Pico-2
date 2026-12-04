@@ -148,11 +148,9 @@ async def logToCloud(color, cloudinterval, passedTiltScan):
     global checkConnectionCounter
     global consecutive_enomem_errors
     global http_busy
-    if not clock_is_set():
-        # Timestamps would be from 2021 (no NTP sync yet); time_keeper() will fix the clock
-        print('Clock not synced yet, skipping log for ' + color)
-        led.value(0)
-        return False
+    # Without an NTP sync the clock counts from 2000-01-01 00:00 at power-on (see
+    # start_uptime_clock): local logging still runs with those uptime timestamps, cloud posts wait.
+    synced = clock_is_set()
     print(lastLogged)
     # Only log if interval has passed
     for config_file in os.listdir():
@@ -186,7 +184,13 @@ async def logToCloud(color, cloudinterval, passedTiltScan):
         print('couldnt open json settings file for color ' + color)
         led.value(0)
         return False
-    excelTimeStamp = convertToExcelTime(int(passedTiltScan.get('timestamp', '0')), int(tiltAppData.get('timezoneoffsetsec', '0')))
+    if not synced and tiltAppData.get('logLocally', '') != 'true':
+        print('Clock not synced yet, skipping log for ' + color)
+        led.value(0)
+        return False
+    # Uptime timestamps aren't wall-clock time, so no time-zone shift for them
+    tz_offset = int(tiltAppData.get('timezoneoffsetsec', '0')) if synced else 0
+    excelTimeStamp = convertToExcelTime(int(passedTiltScan.get('timestamp', '0')), tz_offset)
     if len(color.split('-')) == 1:
         precal_temp = passedTiltScan.get('major', 0)
         precal_sg = passedTiltScan.get('minor', 0) / 1000
@@ -217,13 +221,17 @@ async def logToCloud(color, cloudinterval, passedTiltScan):
         lastLogged[color + ' logging'] = True
     led.value(1)
     if tiltAppData.get('logLocally', '') == 'true':
-        time_sec = time.time() - int(tiltAppData.get('timezoneoffsetsec', '0'))
+        time_sec = time.time() - tz_offset
         time_tuple = time.localtime(time_sec)
         time_string = f"{time_tuple[0]}-{time_tuple[1]:02}-{time_tuple[2]:02} {time_tuple[3]:02}:{time_tuple[4]:02}"
         beername = url_decode(tiltAppData.get('beername', 'unknown'))
         log_to_csv('log.csv', [time_string, excelTimeStamp, str(round(sg,4)),str(round(temp,1)),logColor, beername.split(',')[0], comment], 200, ['Timestamp', 'Timepoint', 'SG', 'Temp', 'Color', 'Beer', 'Comment'])
         lastLogged[color] = time.time()
     if SSID == '' and KEY == '':
+        return
+    if not synced:
+        print('Clock not synced yet: logged ' + color + ' locally only')
+        led.value(0)
         return
     for cloudurl in cloudurls:
      if cloudurl != '':
@@ -604,6 +612,19 @@ def delete_file(filename):
 
 def clock_is_set():
     return time.time() > MIN_VALID_TIME
+
+UPTIME_EPOCH_YEAR = 2000
+
+def start_uptime_clock():
+    # Until NTP sets the real time, run the clock from 2000-01-01 00:00:00 at power-on, so log
+    # timestamps read as time since power-on (e.g. 2000-01-02 03:15 = 1 day 3 h 15 min) and are
+    # easy to spot. 2000-01-01 is MicroPython's own embedded epoch; Excel serial 36526.
+    # Skipped after a soft reset that kept an uptime or NTP clock.
+    if clock_is_set() or time.localtime()[0] == UPTIME_EPOCH_YEAR:
+        return
+    # RTC tuple: (year, month, day, weekday, hours, minutes, seconds, subseconds); 2000-01-01 = Saturday (5)
+    machine.RTC().datetime((UPTIME_EPOCH_YEAR, 1, 1, 5, 0, 0, 0, 0))
+    print('Clock not set: counting from 2000-01-01 00:00 (uptime) until NTP sync')
 
 async def set_time_from_ntp(retries=3, delay=2):
     # Sync the clock once (with a few quick retries). Never resets on failure: time_keeper()
@@ -1424,6 +1445,7 @@ async def main():
     # LED blink task runs for the whole session; it only blinks while led_flash_interval[1] is True
     # (= waiting for Wi-Fi credentials / not connected)
     asyncio.create_task(flash_led())
+    start_uptime_clock()
     # DAC output runs from boot, independent of Wi-Fi (resumes the Tilt saved in DAC.json)
     dac_load_target()
     dac_init_device()
