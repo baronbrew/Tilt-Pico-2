@@ -125,7 +125,8 @@ last_ntp_sync = 0
 
 # --- DAC variant: M5Stack DAC 2 Unit (U012-B) on I2C. V0 = temperature, V1 = SG ---
 FIRMWARE_VARIANT = 'DAC'
-DAC_FILE = 'DAC.json'          # {"color": ..., "mac": ...} of the Tilt being output, kept across power cycles
+DAC_FILE = 'DAC.json'          # {"color", "mac"} of the Tilt being output (kept across power cycles), and
+                               # optional "trim": [[gain, offset_mv] V0, [gain, offset_mv] V1] for this DAC unit
 DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
 DAC_I2C_SDA = 4
 DAC_I2C_SCL = 5
@@ -706,7 +707,7 @@ def dac_init_device():
     global dac_dev, dac_retry_ms
     dac_retry_ms = time.ticks_ms()
     try:
-        dac_dev = dac.DAC2(DAC_I2C_ID, DAC_I2C_SDA, DAC_I2C_SCL)
+        dac_dev = dac.DAC2(DAC_I2C_ID, DAC_I2C_SDA, DAC_I2C_SCL, trim=dac_target.get('trim'))
         print('DAC unit found at I2C address ' + hex(dac_dev.addr))
     except Exception as e:
         dac_dev = None
@@ -769,7 +770,8 @@ def dac_select(mac, uuid, minor):
     color = tilt_color_name(uuid, minor)
     if dac_target.get('mac') != mac or dac_target.get('color') != color:
         print('DAC Tilt is now ' + color + ' (' + mac + ')')
-        dac_target = { 'color' : color, 'mac' : mac }
+        dac_target['color'] = color   # update in place: keeps the unit's "trim"
+        dac_target['mac'] = mac
         try:
             with open(DAC_FILE, 'w') as f:
                 f.write(ujson.dumps(dac_target))
