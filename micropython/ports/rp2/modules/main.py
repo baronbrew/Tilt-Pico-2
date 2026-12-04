@@ -143,6 +143,9 @@ dac_cal = None                 # cached calibration lists for the DAC Tilt; None
 dac_last_reading = None        # (timestamp, major, minor) last written to the DAC
 dac_beacon_until = None        # ticks_ms when the confirmation beacon ends
 dac_status = {}                # served at /dac
+dac_printed = None             # (temp, sg) last printed to the console
+main_logging_active = False    # the main loop's loggingController() is running (Wi-Fi up)
+OFFLINE_LOG_CHECK_S = 30       # how often offline_logging_loop() checks for logs due
 
 async def logToCloud(color, cloudinterval, passedTiltScan):
     global lastLogged
@@ -842,6 +845,11 @@ def dac_update_output():
     dac_dev.set_mv(0, temp_mv)   # V0 = temperature
     dac_dev.set_mv(1, sg_mv)     # V1 = SG
     dac_last_reading = reading
+    global dac_printed
+    shown = (round(temp, 1), round(sg, 4))
+    if shown != dac_printed:
+        dac_printed = shown
+        print('DAC ' + str(dac_target.get('color')) + ': ' + str(shown[0]) + ' F -> V0 ' + str(dac_dev.mv[0]) + ' mV, SG ' + str(shown[1]) + ' -> V1 ' + str(dac_dev.mv[1]) + ' mV' + ('' if (temp_cal or sg_cal) else ' (raw, no calibration)'))
     dac_status = {
         'color' : dac_target.get('color'), 'mac' : mac,
         'temp_f' : round(temp, 2), 'sg' : round(sg, 4),
@@ -1178,6 +1186,46 @@ def url_decode(s):
             i += 1
     return "".join(decoded_chars)
 
+async def log_tilts_in_list():
+    # Log every Tilt in tiltScanList that has a config file (interval checks are in logToCloud)
+    savedTiltScanList = tiltScanList[:]
+    for tiltScan in savedTiltScanList:
+        for config_file in os.listdir():
+            if config_file.startswith('config-'):
+                config = config_file[:-5]
+                configMac = await getMac(config)
+                if len(config.split('_')) == 1:
+                    if config.split('-')[2] + configMac == tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + tiltScan.get('mac', 'unknown'):
+                        if tiltScan.get('minor', 'unknown') > 5000:
+                            print(f"Free memory before check logging: {gc.mem_free()} bytes")
+                            await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + '-HD', config_file.split('-')[1], tiltScan)
+                        else:
+                            print(f"Free memory before check logging: {gc.mem_free()} bytes")
+                            await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1], config_file.split('-')[1], tiltScan)
+                elif len(config.split('_')) == 2:
+                    if config.split('_')[1] == tiltScan.get('mac', 'unknown'):
+                        if tiltScan.get('minor', 'unknown') > 5000:
+                            print(f"Free memory before check logging: {gc.mem_free()} bytes")
+                            await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + '-HD' + '_' + tiltScan.get('mac', 'unknown'), config_file.split('-')[1], tiltScan) 
+                        else:
+                            print(f"Free memory before check logging: {gc.mem_free()} bytes")
+                            await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + '_' + tiltScan.get('mac', 'unknown'), config_file.split('-')[1], tiltScan)
+
+async def offline_logging_loop():
+    # While the normal logging loop isn't running (setup mode, or waiting for the router at boot),
+    # log from the readings the setup scan keeps collecting. Local log only: logToCloud skips cloud
+    # posts without Wi-Fi or a synced clock.
+    while not main_logging_active:
+        await asyncio.sleep(OFFLINE_LOG_CHECK_S)
+        if main_logging_active:
+            break
+        try:
+            prune_tilt_list()
+            await log_tilts_in_list()
+        except Exception as e:
+            print('offline logging error: ' + str(e))
+        led.value(0)
+
 async def loggingController(period = 5, scanlength = 3030):
     global checkLoggingCounter
     if checkLoggingCounter % 5 == 0:
@@ -1185,29 +1233,8 @@ async def loggingController(period = 5, scanlength = 3030):
             await asyncio.wait_for(tiltscanner(scanlength, 'tilts'), timeout=4)    
         except asyncio.TimeoutError:
             print("tiltscanner timed out")
-        savedTiltScanList = tiltScanList[:]
-        for tiltScan in savedTiltScanList:
-            for config_file in os.listdir():
-                if config_file.startswith('config-'):
-                    config = config_file[:-5]
-                    configMac = await getMac(config)
-                    if len(config.split('_')) == 1:
-                        if config.split('-')[2] + configMac == tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + tiltScan.get('mac', 'unknown'):
-                            if tiltScan.get('minor', 'unknown') > 5000:
-                                print(f"Free memory before check logging: {gc.mem_free()} bytes")
-                                await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + '-HD', config_file.split('-')[1], tiltScan)
-                            else:
-                                print(f"Free memory before check logging: {gc.mem_free()} bytes")
-                                await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1], config_file.split('-')[1], tiltScan)
-                    elif len(config.split('_')) == 2:
-                        if config.split('_')[1] == tiltScan.get('mac', 'unknown'):
-                            if tiltScan.get('minor', 'unknown') > 5000:
-                                print(f"Free memory before check logging: {gc.mem_free()} bytes")
-                                await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + '-HD' + '_' + tiltScan.get('mac', 'unknown'), config_file.split('-')[1], tiltScan) 
-                            else:
-                                print(f"Free memory before check logging: {gc.mem_free()} bytes")
-                                await logToCloud(tiltColors[int(tiltScan.get('uuid', 'a495bb1')[6]) - 1] + '_' + tiltScan.get('mac', 'unknown'), config_file.split('-')[1], tiltScan)
-            checkLoggingCounter = 0
+        await log_tilts_in_list()
+        checkLoggingCounter = 0
     checkLoggingCounter += 1
     # 0 second pause to allow other tasks to run
     await asyncio.sleep(period)
@@ -1442,6 +1469,7 @@ async def main():
     global pico_MAC
     global checkConnectionCounter
     global failed_checks
+    global main_logging_active
     # start updating task
     asyncio.create_task(reset_button_reader())
     # LED blink task runs for the whole session; it only blinks while led_flash_interval[1] is True
@@ -1452,6 +1480,7 @@ async def main():
     dac_load_target()
     dac_init_device()
     asyncio.create_task(dac_loop())
+    asyncio.create_task(offline_logging_loop())
     try:
         with open('wifi.json', 'r') as f:
          data = ujson.load(f)
@@ -1526,7 +1555,8 @@ async def main():
     # continuous Tilt scanning in the background (the web server and logging just read the list)
     asyncio.create_task(tilt_scan_loop())
 
-    # main task to control automatic logging
+    # main task to control automatic logging (offline_logging_loop() stops now)
+    main_logging_active = True
     while True:
        await loggingController()
        checkConnectionCounter += 1
