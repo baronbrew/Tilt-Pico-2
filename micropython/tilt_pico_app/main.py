@@ -679,10 +679,6 @@ def tilt_color_name(uuid, minor):
         color = color + '-HD'
     return color
 
-def config_color(config_file):
-    # 'config-15-RED-HD_abc123.json' -> 'RED-HD_abc123'
-    return '-'.join(config_file[:-5].split('-')[2:])
-
 def find_config_for_mac(mac):
     # Returns (file name, settings dict) of the config file whose Tilt MAC matches, or (None, {})
     for config_file in os.listdir():
@@ -735,13 +731,9 @@ def dac_ensure_local_log(mac, color):
             except OSError as e:
                 print('Could not update ' + config_file + ': ' + str(e))
         return
-    # No config for this Tilt yet. If another Tilt of the same color already owns the plain
-    # 'config-NN-COLOR.json' name, use the per-MAC form 'COLOR_mac' like the app does.
-    log_color = color
-    for f in os.listdir():
-        if f.startswith('config-') and f.endswith('.json') and config_color(f) == color:
-            log_color = color + '_' + mac
-            break
+    # No config for this Tilt yet: create one in the app's per-MAC form, 'COLOR_mac'
+    # (e.g. config-15-BLACK_d8ac6ea82b98.json), so it can't clash with another Tilt of the same color
+    log_color = color + '_' + mac
     data = {
         'color' : log_color,
         'cloudinterval' : DAC_LOG_INTERVAL,
