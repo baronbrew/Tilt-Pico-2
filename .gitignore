@@ -5,3 +5,5 @@ micropython/ports/rp2/modules/builds/.DS_Store
 micropython/.DS_Store
 micropython/ports/.DS_Store
 micropython/ports/rp2/.DS_Store
+
+__pycache__/
