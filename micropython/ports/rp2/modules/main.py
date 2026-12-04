@@ -34,6 +34,7 @@ from ResponseBuilder import ResponseBuilder
 import calibration
 import beacon
 import decrypt
+import dac
 from PacketReassembler import PacketReassembler
 import network, socket, time
 import ntptime
@@ -121,6 +122,26 @@ NTP_RESYNC_S = 3600
 # unreachable for this many checks (~30 min), rejoin Wi-Fi (no reboot) in case the link is stale.
 INTERNET_DOWN_REJOIN_CHECKS = 30
 last_ntp_sync = 0
+
+# --- DAC variant: M5Stack DAC 2 Unit (U012-B) on I2C. V0 = temperature, V1 = SG ---
+FIRMWARE_VARIANT = 'DAC'
+DAC_FILE = 'DAC.json'          # {"color": ..., "mac": ...} of the Tilt being output, kept across power cycles
+DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
+DAC_I2C_SDA = 4
+DAC_I2C_SCL = 5
+DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt
+DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
+DAC_BEACON_S = 60              # how long the confirmation beacon replaces the normal one
+DAC_LOG_INTERVAL = '15'        # minutes, for the local-log config file created for the DAC Tilt
+DAC_RETRY_S = 30               # retry finding the DAC unit this often if it isn't answering
+dac_dev = None                 # dac.DAC2 once found on the bus
+dac_retry_ms = 0
+dac_target = {}                # contents of DAC.json
+dac_pending = None             # (mac, uuid, minor) of a Tilt heard above DAC_SELECT_RSSI, handled by dac_loop()
+dac_cal = None                 # cached calibration lists for the DAC Tilt; None = (re)load from config files
+dac_last_reading = None        # (timestamp, major, minor) last written to the DAC
+dac_beacon_until = None        # ticks_ms when the confirmation beacon ends
+dac_status = {}                # served at /dac
 
 async def logToCloud(color, cloudinterval, passedTiltScan):
     global lastLogged
@@ -365,6 +386,28 @@ def update_tilt_list(uuid, mac, major, minor, tx_power, rssi):
       tiltScanList.pop(oldest)
   tiltScanList.append({ "uuid" : uuid, "mac" : mac, "major" : major, "minor" : minor, "tx_power" : tx_power, "rssi" : rssi, "timestamp" : now })
 
+def note_dac_candidate(uuid, mac, minor, rssi):
+  # Called for every Tilt advertisement. File writes and beacon changes happen later in dac_loop().
+  global dac_pending
+  if rssi > DAC_SELECT_RSSI:
+      dac_pending = (mac, uuid, minor)
+
+def parse_tilt_adv(result):
+  # Record a Tilt advertisement; returns False if this isn't one
+  if binascii.hexlify(result.adv_data[9:12]) == b'a495bb' and binascii.hexlify(result.adv_data[13:25]) == b'c5b14b44b5121370f02d74de' or binascii.hexlify(result.adv_data[6:9]) == b'a495bb' and binascii.hexlify(result.adv_data[10:22]) == b'c5b14b44b5121370f02d74de':
+      offSet = 0
+      if binascii.hexlify(result.adv_data[6:9]) == b'a495bb':
+        offSet = -3
+      UUID = str(binascii.hexlify(result.adv_data[9 + offSet : 25 + offSet]).decode())
+      MAC = str(binascii.hexlify(result.device.addr).decode())
+      MAJOR = int(binascii.hexlify(result.adv_data[ 25 + offSet : 27 + offSet ]), 16)
+      MINOR = int(binascii.hexlify(result.adv_data[ 27 + offSet : 29 + offSet ]), 16)
+      TX_POWER = str(int(binascii.hexlify(result.adv_data[ 29 + offSet : 31 + offSet ]), 16))
+      update_tilt_list(UUID, MAC, MAJOR, MINOR, TX_POWER, result.rssi)
+      note_dac_candidate(UUID, MAC, MINOR, result.rssi)
+      return True
+  return False
+
 async def tilt_scan_loop():
   # Normal-mode background scanner: keeps tiltScanList fresh so the web server and logging just
   # read it. Holds off while an HTTPS post runs so Wi-Fi has the shared CYW43 radio to itself.
@@ -485,17 +528,11 @@ async def _run_scan(SCANLENGTH, SCANFOR, reassembler_1):
                     creds_received = True
                     led_flash_interval = [4, False]
                     break
+                else:
+                 # Keep Tilt readings (and DAC selection) going while waiting for Wi-Fi / setup
+                 parse_tilt_adv(result)
             elif SCANFOR == 'tilts':
-                if binascii.hexlify(result.adv_data[9:12]) == b'a495bb' and binascii.hexlify(result.adv_data[13:25]) == b'c5b14b44b5121370f02d74de' or binascii.hexlify(result.adv_data[6:9]) == b'a495bb' and binascii.hexlify(result.adv_data[10:22]) == b'c5b14b44b5121370f02d74de':
-                      offSet = 0
-                      if binascii.hexlify(result.adv_data[6:9]) == b'a495bb':
-                        offSet = -3
-                      UUID = str(binascii.hexlify(result.adv_data[9 + offSet : 25 + offSet]).decode())
-                      MAC = str(binascii.hexlify(result.device.addr).decode())
-                      MAJOR = int(binascii.hexlify(result.adv_data[ 25 + offSet : 27 + offSet ]), 16)
-                      MINOR = int(binascii.hexlify(result.adv_data[ 27 + offSet : 29 + offSet ]), 16)
-                      TX_POWER = str(int(binascii.hexlify(result.adv_data[ 29 + offSet : 31 + offSet ]), 16))
-                      update_tilt_list(UUID, MAC, MAJOR, MINOR, TX_POWER, result.rssi)
+                parse_tilt_adv(result)
 
 async def create_settings_file(color, data, targetTiltScan):
   global tiltColors
@@ -523,6 +560,7 @@ async def create_settings_file(color, data, targetTiltScan):
     with open('config-' + data['cloudinterval'] + '-' + data['color'] + '.json', 'w') as f:
       f.write(ujson.dumps(data))
     print(f'File "{data['color']}" created successfully.')
+    dac_invalidate_calibration()  # the DAC Tilt's calibration may have changed
   except OSError as e:
     print(f"Error creating file: {e}")
   
@@ -607,7 +645,217 @@ async def time_keeper():
             await asyncio.sleep(NTP_RETRY_S)
 
 
+# ---------------- DAC output ----------------
 
+def tilt_color_name(uuid, minor):
+    # 'RED' for a standard Tilt, 'RED-HD' for a Tilt Pro / HD (minor above 5000)
+    color = tiltColors[int(uuid[6]) - 1]
+    if minor > 5000:
+        color = color + '-HD'
+    return color
+
+def config_color(config_file):
+    # 'config-15-RED-HD_abc123.json' -> 'RED-HD_abc123'
+    return '-'.join(config_file[:-5].split('-')[2:])
+
+def find_config_for_mac(mac):
+    # Returns (file name, settings dict) of the config file whose Tilt MAC matches, or (None, {})
+    for config_file in os.listdir():
+        if config_file.startswith('config-') and config_file.endswith('.json'):
+            try:
+                with open(config_file, 'r') as f:
+                    data = ujson.load(f)
+            except Exception:
+                continue
+            if data.get('mac') == mac:
+                return config_file, data
+    return None, {}
+
+def dac_load_target():
+    global dac_target
+    try:
+        with open(DAC_FILE, 'r') as f:
+            dac_target = ujson.load(f)
+        print('DAC Tilt from ' + DAC_FILE + ': ' + str(dac_target))
+    except Exception:
+        dac_target = {}
+        print('No ' + DAC_FILE + ' yet: hold a Tilt against the Pico to choose the DAC Tilt')
+
+def dac_init_device():
+    global dac_dev, dac_retry_ms
+    dac_retry_ms = time.ticks_ms()
+    try:
+        dac_dev = dac.DAC2(DAC_I2C_ID, DAC_I2C_SDA, DAC_I2C_SCL)
+        print('DAC unit found at I2C address ' + hex(dac_dev.addr))
+    except Exception as e:
+        dac_dev = None
+        print('DAC unit not available: ' + str(e))
+
+def dac_invalidate_calibration():
+    # Config files changed (app /sync or removal): reload calibration before the next output
+    global dac_cal, dac_last_reading
+    dac_cal = None
+    dac_last_reading = None
+
+def dac_ensure_local_log(mac, color):
+    # Make sure the DAC Tilt also logs to log.csv on the Pico (default 15 min interval)
+    config_file, data = find_config_for_mac(mac)
+    if config_file is not None:
+        if data.get('logLocally', '') != 'true':
+            data['logLocally'] = 'true'
+            try:
+                with open(config_file, 'w') as f:
+                    f.write(ujson.dumps(data))
+                print('Enabled local logging in ' + config_file)
+            except OSError as e:
+                print('Could not update ' + config_file + ': ' + str(e))
+        return
+    # No config for this Tilt yet. If another Tilt of the same color already owns the plain
+    # 'config-NN-COLOR.json' name, use the per-MAC form 'COLOR_mac' like the app does.
+    log_color = color
+    for f in os.listdir():
+        if f.startswith('config-') and f.endswith('.json') and config_color(f) == color:
+            log_color = color + '_' + mac
+            break
+    data = {
+        'color' : log_color,
+        'cloudinterval' : DAC_LOG_INTERVAL,
+        'cloudurls' : ',,',
+        'logLocally' : 'true',
+        'mac' : mac,
+        'beername' : 'DAC',
+        'timezoneoffsetsec' : '0',
+        'tilttempcal' : '', 'actualtempcal' : '',
+        'tiltSGcal' : '', 'actualSGcal' : '',
+    }
+    config_file = 'config-' + DAC_LOG_INTERVAL + '-' + log_color + '.json'
+    try:
+        with open(config_file, 'w') as f:
+            f.write(ujson.dumps(data))
+        print('Created ' + config_file + ' for local logging of the DAC Tilt')
+    except OSError as e:
+        print('Could not create ' + config_file + ': ' + str(e))
+
+def dac_beacon_minor(color):
+    minor = tiltColors.index(color.split('-')[0]) + 1
+    if color.endswith('-HD'):
+        minor += 10
+    return minor
+
+def dac_select(mac, uuid, minor):
+    # A Tilt was held against the Pico: make it the DAC Tilt and show its color on the beacon
+    global dac_target, dac_beacon_until
+    color = tilt_color_name(uuid, minor)
+    if dac_target.get('mac') != mac or dac_target.get('color') != color:
+        print('DAC Tilt is now ' + color + ' (' + mac + ')')
+        dac_target = { 'color' : color, 'mac' : mac }
+        try:
+            with open(DAC_FILE, 'w') as f:
+                f.write(ujson.dumps(dac_target))
+        except OSError as e:
+            print('Could not save ' + DAC_FILE + ': ' + str(e))
+        dac_ensure_local_log(mac, color)
+        dac_invalidate_calibration()
+        beacon_due = True
+    else:
+        beacon_due = dac_beacon_until is None  # same Tilt again: re-show the color if it's not showing
+    if beacon_due:
+        try:
+            beacon.showTemporary(DAC_BEACON_MAJOR, dac_beacon_minor(color))
+            print('DAC confirmation beacon: ' + str(DAC_BEACON_MAJOR) + '/' + str(dac_beacon_minor(color)))
+        except Exception as e:
+            print('Could not show DAC beacon: ' + str(e))
+    # Keep showing it while the Tilt stays close, then for DAC_BEACON_S after it is moved away
+    dac_beacon_until = time.ticks_add(time.ticks_ms(), DAC_BEACON_S * 1000)
+
+def dac_load_calibration():
+    # Calibration points for the DAC Tilt from its config file (matched by MAC); empty = raw values
+    config_file, data = find_config_for_mac(dac_target.get('mac'))
+    if config_file is None:
+        return {}
+    cal = {}
+    for key in ('tilttempcal', 'actualtempcal', 'tiltSGcal', 'actualSGcal'):
+        cal[key] = processCalibrationValues(data.get(key, ''))
+    cal['file'] = config_file
+    return cal
+
+def apply_cal(measured_points, actual_points, value):
+    if measured_points and actual_points and len(measured_points) == len(actual_points):
+        result = calibration.calibrate_value(measured_points, actual_points, value)
+        if result is not None:
+            return result, True
+    return value, False
+
+def dac_update_output():
+    global dac_cal, dac_last_reading, dac_status
+    mac = dac_target.get('mac')
+    if mac is None:
+        return
+    entry = None
+    for t in tiltScanList:
+        if t.get('mac') == mac:
+            entry = t
+            break
+    if entry is None:
+        return
+    reading = (entry.get('timestamp', 0), entry.get('major', 0), entry.get('minor', 0))
+    if reading == dac_last_reading or dac_dev is None:
+        return
+    hd = reading[2] > 5000
+    if hd:
+        temp_raw = reading[1] / 10
+        sg_raw = reading[2] / 10000
+    else:
+        temp_raw = reading[1]
+        sg_raw = reading[2] / 1000
+    cal = dac_cal
+    if cal is None:
+        cal = dac_load_calibration()
+        dac_cal = cal
+    temp, temp_cal = apply_cal(cal.get('tilttempcal'), cal.get('actualtempcal'), temp_raw)
+    sg, sg_cal = apply_cal(cal.get('tiltSGcal'), cal.get('actualSGcal'), sg_raw)
+    temp_mv = dac.temp_to_mv(temp)
+    sg_mv = dac.sg_to_mv(sg)
+    dac_dev.set_mv(0, temp_mv)   # V0 = temperature
+    dac_dev.set_mv(1, sg_mv)     # V1 = SG
+    dac_last_reading = reading
+    dac_status = {
+        'color' : dac_target.get('color'), 'mac' : mac,
+        'temp_f' : round(temp, 2), 'sg' : round(sg, 4),
+        'temp_calibrated' : temp_cal, 'sg_calibrated' : sg_cal,
+        'calibration_file' : cal.get('file', ''),
+        'v0_temp_mv' : dac_dev.mv[0], 'v1_sg_mv' : dac_dev.mv[1],
+        'reading_time' : reading[0], 'rssi' : entry.get('rssi'),
+    }
+
+async def dac_loop():
+    # Runs for the whole session (setup mode and Wi-Fi outages included): handles Tilt selection,
+    # writes new readings of the DAC Tilt to the DAC, and ends the confirmation beacon.
+    global dac_pending, dac_beacon_until
+    while True:
+        try:
+            if dac_dev is None and time.ticks_diff(time.ticks_ms(), dac_retry_ms) >= DAC_RETRY_S * 1000:
+                dac_init_device()
+                dac_invalidate_calibration()  # rewrite the outputs once it answers
+            if dac_pending is not None:
+                mac, uuid, minor = dac_pending
+                dac_pending = None
+                dac_select(mac, uuid, minor)
+            dac_update_output()
+            if dac_beacon_until is not None and time.ticks_diff(time.ticks_ms(), dac_beacon_until) >= 0:
+                dac_beacon_until = None
+                beacon.endTemporary()
+        except Exception as e:
+            print('DAC error: ' + str(e))
+            if isinstance(e, OSError):
+                dac_dev_lost()
+        await asyncio.sleep_ms(1000)
+
+def dac_dev_lost():
+    # I2C write failed (unit unplugged?): look for it again after DAC_RETRY_S
+    global dac_dev, dac_retry_ms
+    dac_dev = None
+    dac_retry_ms = time.ticks_ms()
 
 
 # coroutine to handle HTTP request
@@ -692,6 +940,13 @@ async def handle_request(reader, writer):
             beacon.startiBeacon(999, 999)
             reset = delete_file('wifi.json')
             reset = delete_file('wifi-backup.json')
+        elif request.url_match('/dac'):
+            status = dict(dac_status)
+            status['dac_tilt'] = dac_target
+            status['dac_found'] = dac_dev is not None
+            if dac_dev is not None:
+                status['dac_i2c_address'] = hex(dac_dev.addr)
+            response_builder.set_body_from_dict(status)
         elif request.url_match('/lastlogged'):
             response_builder.set_body_from_dict(lastLogged)
         elif request.url_match('/remove_config_file'):
@@ -707,6 +962,7 @@ async def handle_request(reader, writer):
                         lastLogged[tiltColorRequested + ' logging'] = False
             if tiltColorRequested == 'all':
                 response_builder.set_body_from_dict({ 'result' : 'Success: all colors removed'})
+            dac_invalidate_calibration()
         elif request.url_match('/remove_log_file'):
             try:
                 os.stat('log.csv')
@@ -757,7 +1013,7 @@ async def handle_request(reader, writer):
             for config_file in os.listdir():
                 if config_file.startswith('config-'):
                     config_files.append(config_file)
-            response_builder.set_body_from_dict({'ip_address' : pico_IP, 'tilt_pico_version' : TP_ver,'tilt_pico_temperature_f' : temp_f, 'tilt_pico_mac_address' : pico_MAC, 'tilt_pico_configuration_files' : config_files, 'clock_synced' : clock_is_set(), 'last_time_sync' : last_ntp_sync })
+            response_builder.set_body_from_dict({'ip_address' : pico_IP, 'tilt_pico_version' : TP_ver,'tilt_pico_temperature_f' : temp_f, 'tilt_pico_mac_address' : pico_MAC, 'tilt_pico_configuration_files' : config_files, 'clock_synced' : clock_is_set(), 'last_time_sync' : last_ntp_sync, 'firmware_variant' : FIRMWARE_VARIANT, 'dac_tilt' : dac_target })
         # try to serve static file
         else:
             response_builder.serve_static_file(request.url)
@@ -1168,6 +1424,10 @@ async def main():
     # LED blink task runs for the whole session; it only blinks while led_flash_interval[1] is True
     # (= waiting for Wi-Fi credentials / not connected)
     asyncio.create_task(flash_led())
+    # DAC output runs from boot, independent of Wi-Fi (resumes the Tilt saved in DAC.json)
+    dac_load_target()
+    dac_init_device()
+    asyncio.create_task(dac_loop())
     try:
         with open('wifi.json', 'r') as f:
          data = ujson.load(f)
