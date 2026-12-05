@@ -130,7 +130,7 @@ DAC_FILE = 'DAC.json'          # {"color", "mac"} of the Tilt being output (kept
 DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
 DAC_I2C_SDA = 4
 DAC_I2C_SCL = 5
-DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt...
+DAC_SELECT_RSSI = -28          # a Tilt heard at this strength or stronger (held against the Pico) becomes the DAC Tilt...
 DAC_SELECT_COUNT = 3           # ...after this many strong readings in a row...
 DAC_SELECT_WINDOW_S = 30       # ...within this many seconds
 DAC_SELECT_GAP_MS = 1500       # strong readings closer together than this count as one
@@ -406,14 +406,14 @@ def update_tilt_list(uuid, mac, major, minor, tx_power, rssi):
 
 def note_dac_candidate(uuid, mac, minor, rssi):
   # Called for every Tilt advertisement. A Tilt is selected after DAC_SELECT_COUNT readings in a
-  # row above DAC_SELECT_RSSI (any weaker reading from it resets the count) within
+  # row at or above DAC_SELECT_RSSI (any weaker reading from it resets the count) within
   # DAC_SELECT_WINDOW_S. Readings closer together than DAC_SELECT_GAP_MS count once: one strong
   # moment can arrive as several reports and would otherwise fill the count by itself.
   # Each counted strong reading gives a short LED flash, so the user can see it working.
   # File writes and beacon changes happen later in dac_loop().
   global dac_pending, dac_strong
   now = time.ticks_ms()
-  if rssi > DAC_SELECT_RSSI:
+  if rssi >= DAC_SELECT_RSSI:
       if dac_strong is not None and dac_strong[0] == mac and time.ticks_diff(now, dac_strong[1]) <= DAC_SELECT_WINDOW_S * 1000:
           if time.ticks_diff(now, dac_strong[2]) < DAC_SELECT_GAP_MS:
               return
