@@ -135,10 +135,11 @@ DAC_SELECT_COUNT = 1           # ...after this many strong readings in a row (1:
 DAC_SELECT_WINDOW_S = 30       # ...within this many seconds
 DAC_SELECT_GAP_MS = 1500       # strong readings closer together than this count as one
 DAC_LED_FLASH_MS = 150         # LED flash on each counted strong reading
-DAC_SELECT_BOOT_S = 120        # the DAC Tilt can only be changed this long after boot (a Tilt resting near the
-                               # Pico can't take over later); with no DAC Tilt chosen yet, selection stays open
+DAC_SELECT_BOOT_S = 120        # the DAC Tilt can only be changed this long after boot, and only once: selection
+                               # closes as soon as a Tilt is set (a Tilt resting near the Pico can't take over
+                               # later); with no DAC Tilt chosen yet, selection stays open
 dac_boot_ms = time.ticks_ms()  # when this boot started
-dac_select_open = True         # still within DAC_SELECT_BOOT_S of boot, or no DAC Tilt chosen yet
+dac_select_open = True         # no Tilt set since boot, and within DAC_SELECT_BOOT_S of boot or no DAC Tilt chosen yet
 dac_strong = None              # [mac, first counted ticks_ms, last counted ticks_ms, count] of the current candidate
 dac_led_steps = []             # pending (ticks_ms, LED value) steps of the current flash pattern
 DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
@@ -925,6 +926,7 @@ async def dac_loop():
                 mac, uuid, minor = dac_pending
                 dac_pending = None
                 dac_select(mac, uuid, minor)
+                dac_close_select_window()  # one Tilt per boot
             dac_check_select_window()
             dac_update_output()
             if dac_beacon_until is not None and time.ticks_diff(time.ticks_ms(), dac_beacon_until) >= 0:
@@ -938,8 +940,13 @@ async def dac_loop():
 
 def dac_check_select_window():
     # Close Tilt selection DAC_SELECT_BOOT_S after boot, once a DAC Tilt has been chosen
-    global dac_select_open, dac_strong
     if dac_select_open and dac_target.get('mac') and time.ticks_diff(time.ticks_ms(), dac_boot_ms) > DAC_SELECT_BOOT_S * 1000:
+        dac_close_select_window()
+
+def dac_close_select_window():
+    # No more Tilt selection until the next boot
+    global dac_select_open, dac_strong
+    if dac_select_open:
         dac_select_open = False
         dac_strong = None
         print('DAC Tilt selection closed (' + str(dac_target.get('color')) + '); reboot the Pico to change it')
