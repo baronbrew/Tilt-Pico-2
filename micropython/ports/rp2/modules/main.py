@@ -133,7 +133,8 @@ DAC_I2C_SCL = 5
 DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt...
 DAC_SELECT_COUNT = 3           # ...after this many strong readings in a row...
 DAC_SELECT_WINDOW_S = 20       # ...within this many seconds (ignores one-off RSSI spikes)
-dac_strong = None              # [mac, first strong reading ticks_ms, count] of the current candidate
+DAC_SELECT_GAP_MS = 1500       # strong readings closer together than this count as one
+dac_strong = None              # [mac, first counted ticks_ms, last counted ticks_ms, count] of the current candidate
 DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
 DAC_BEACON_S = 60              # how long the confirmation beacon replaces the normal one
 DAC_LOG_INTERVAL = '15'        # minutes, for the local-log config file created for the DAC Tilt
@@ -407,17 +408,23 @@ def note_dac_candidate(uuid, mac, minor, rssi):
   # that Tilt resets the count) within DAC_SELECT_WINDOW_S. A Tilt advertises about every 3 s,
   # so holding it against the Pico for 10-15 s selects it.
   # File writes and beacon changes happen later in dac_loop().
+  # Strong reports closer together than DAC_SELECT_GAP_MS count once: one strong moment can arrive
+  # as several reports (repeated advertisement / burst) and would otherwise fill the count by itself.
   global dac_pending, dac_strong
   now = time.ticks_ms()
   if rssi > DAC_SELECT_RSSI:
       if dac_strong is not None and dac_strong[0] == mac and time.ticks_diff(now, dac_strong[1]) <= DAC_SELECT_WINDOW_S * 1000:
-          dac_strong[2] += 1
+          if time.ticks_diff(now, dac_strong[2]) < DAC_SELECT_GAP_MS:
+              return
+          dac_strong[2] = now
+          dac_strong[3] += 1
       else:
-          dac_strong = [mac, now, 1]   # [mac, first strong reading ms, count]
-      if dac_strong[2] >= DAC_SELECT_COUNT:
+          dac_strong = [mac, now, now, 1]   # [mac, first counted ms, last counted ms, count]
+      print('DAC candidate ' + tilt_color_name(uuid, minor) + ' ' + str(rssi) + ' dBm (' + str(min(dac_strong[3], DAC_SELECT_COUNT)) + '/' + str(DAC_SELECT_COUNT) + ')')
+      if dac_strong[3] >= DAC_SELECT_COUNT:
           dac_pending = (mac, uuid, minor)
           dac_strong[1] = now          # keep confirming (and extending the beacon) while it's held
-          dac_strong[2] = DAC_SELECT_COUNT - 1
+          dac_strong[3] = DAC_SELECT_COUNT - 1
   elif dac_strong is not None and dac_strong[0] == mac:
       dac_strong = None
 
