@@ -568,6 +568,13 @@ async def create_settings_file(color, data, targetTiltScan):
             elif len(config.split('-')) == 4:
                 if config.split('-')[2] + '-' + config.split('-')[3] == color:
                     delete_file(config_file)
+  # One config per Tilt: also drop any other config for this MAC (e.g. the COLOR_mac one the DAC
+  # variant created automatically), or the Tilt would be logged twice
+  if data['mac'] != 'unknown':
+      while True:
+          old_file, old_data = find_config_for_mac(data['mac'])
+          if old_file is None or not delete_file(old_file):
+              break
   try:
     with open('config-' + data['cloudinterval'] + '-' + data['color'] + '.json', 'w') as f:
       f.write(ujson.dumps(data))
