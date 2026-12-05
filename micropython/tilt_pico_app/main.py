@@ -131,8 +131,8 @@ DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
 DAC_I2C_SDA = 4
 DAC_I2C_SCL = 5
 DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt...
-DAC_SELECT_COUNT = 3           # ...after this many strong readings in a row...
-DAC_SELECT_WINDOW_S = 20       # ...within this many seconds (ignores one-off RSSI spikes)
+DAC_SELECT_COUNT = 4           # ...after this many strong readings in a row...
+DAC_SELECT_WINDOW_S = 30       # ...within this many seconds (ignores one-off RSSI spikes)
 DAC_SELECT_GAP_MS = 1500       # strong readings closer together than this count as one
 dac_strong = None              # [mac, first counted ticks_ms, last counted ticks_ms, count] of the current candidate
 DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
@@ -406,7 +406,8 @@ def note_dac_candidate(uuid, mac, minor, rssi):
   # Called for every Tilt advertisement. A Tilt sitting near the Pico can spike above the threshold
   # now and then, so it takes DAC_SELECT_COUNT strong readings in a row (any weaker reading from
   # that Tilt resets the count) within DAC_SELECT_WINDOW_S. A Tilt advertises about every 3 s,
-  # so holding it against the Pico for 10-15 s selects it.
+  # so holding it against the Pico for about 12-15 s selects it. (A Tilt resting nearby can spike
+  # above -30 dBm every third advertisement; 4 in a row avoids selecting it when a weak one is missed.)
   # File writes and beacon changes happen later in dac_loop().
   # Strong reports closer together than DAC_SELECT_GAP_MS count once: one strong moment can arrive
   # as several reports (repeated advertisement / burst) and would otherwise fill the count by itself.
