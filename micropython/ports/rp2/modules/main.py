@@ -130,7 +130,10 @@ DAC_FILE = 'DAC.json'          # {"color", "mac"} of the Tilt being output (kept
 DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
 DAC_I2C_SDA = 4
 DAC_I2C_SCL = 5
-DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt
+DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt...
+DAC_SELECT_COUNT = 3           # ...after this many strong readings in a row...
+DAC_SELECT_WINDOW_S = 20       # ...within this many seconds (ignores one-off RSSI spikes)
+dac_strong = None              # [mac, first strong reading ticks_ms, count] of the current candidate
 DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
 DAC_BEACON_S = 60              # how long the confirmation beacon replaces the normal one
 DAC_LOG_INTERVAL = '15'        # minutes, for the local-log config file created for the DAC Tilt
@@ -399,10 +402,24 @@ def update_tilt_list(uuid, mac, major, minor, tx_power, rssi):
   tiltScanList.append({ "uuid" : uuid, "mac" : mac, "major" : major, "minor" : minor, "tx_power" : tx_power, "rssi" : rssi, "timestamp" : now })
 
 def note_dac_candidate(uuid, mac, minor, rssi):
-  # Called for every Tilt advertisement. File writes and beacon changes happen later in dac_loop().
-  global dac_pending
+  # Called for every Tilt advertisement. A Tilt sitting near the Pico can spike above the threshold
+  # now and then, so it takes DAC_SELECT_COUNT strong readings in a row (any weaker reading from
+  # that Tilt resets the count) within DAC_SELECT_WINDOW_S. A Tilt advertises about every 3 s,
+  # so holding it against the Pico for 10-15 s selects it.
+  # File writes and beacon changes happen later in dac_loop().
+  global dac_pending, dac_strong
+  now = time.ticks_ms()
   if rssi > DAC_SELECT_RSSI:
-      dac_pending = (mac, uuid, minor)
+      if dac_strong is not None and dac_strong[0] == mac and time.ticks_diff(now, dac_strong[1]) <= DAC_SELECT_WINDOW_S * 1000:
+          dac_strong[2] += 1
+      else:
+          dac_strong = [mac, now, 1]   # [mac, first strong reading ms, count]
+      if dac_strong[2] >= DAC_SELECT_COUNT:
+          dac_pending = (mac, uuid, minor)
+          dac_strong[1] = now          # keep confirming (and extending the beacon) while it's held
+          dac_strong[2] = DAC_SELECT_COUNT - 1
+  elif dac_strong is not None and dac_strong[0] == mac:
+      dac_strong = None
 
 def parse_tilt_adv(result):
   # Record a Tilt advertisement; returns False if this isn't one
@@ -888,6 +905,22 @@ def dac_dev_lost():
     dac_retry_ms = time.ticks_ms()
 
 
+async def read_request(reader):
+    # A fragmented heap can lack one free 2 KB block even with tens of KB free in total. The request
+    # stays in the socket until read, so free memory and retry; as a last resort borrow the TLS
+    # reserve (handle_request takes it back once the request is finished).
+    # Returns (request bytes, whether the TLS reserve was borrowed).
+    try:
+        return await reader.read(2048), False
+    except MemoryError:
+        gc.collect()
+    try:
+        return await reader.read(2048), False
+    except MemoryError:
+        print('No free 2 KB block for the request: borrowing the TLS reserve')
+        release_tls_memory()
+        return await reader.read(2048), True
+
 # coroutine to handle HTTP request
 async def handle_request(reader, writer):
     global tiltScanList
@@ -896,9 +929,10 @@ async def handle_request(reader, writer):
     global checkConnectionCounter
     global checkLoggingCounter  # /sync sets this to 5 so the next loggingController pass logs immediately
     reset = False
+    borrowed_tls = False
     try:
         # allow other tasks to run while waiting for data
-        raw_request = await reader.read(2048)
+        raw_request, borrowed_tls = await read_request(reader)
         request = RequestParser(raw_request)
         response_builder = ResponseBuilder()
         checkConnectionCounter = 1
@@ -1063,6 +1097,18 @@ async def handle_request(reader, writer):
             machine.reset()
     except OSError as e:
         print('connection error ' + str(e.errno) + " " + str(e))
+    except MemoryError as e:
+        # Only this request is lost (the app retries); don't leave an unhandled task exception
+        print('request dropped, out of memory: ' + str(e))
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+    finally:
+        if borrowed_tls:
+            raw_request = request = response_builder = None
+            reserve_tls_memory()  # take the block back now that this request's buffers are free
         
 # coroutine that will run led flashing indicators
 async def flash_led():
