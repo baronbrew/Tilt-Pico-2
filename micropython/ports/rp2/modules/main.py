@@ -130,11 +130,13 @@ DAC_FILE = 'DAC.json'          # {"color", "mac"} of the Tilt being output (kept
 DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
 DAC_I2C_SDA = 4
 DAC_I2C_SCL = 5
-DAC_SELECT_RSSI = -30          # a Tilt held against the Pico becomes the DAC Tilt when the average...
-DAC_SELECT_READINGS = 4        # ...of its last this-many readings is above DAC_SELECT_RSSI (ignores spikes)
-DAC_SELECT_WINDOW_S = 30       # stop tracking a Tilt after this long without a reading above DAC_SELECT_RSSI
-DAC_SELECT_GAP_MS = 1500       # readings closer together than this count as one
-dac_strong = None              # [mac, last strong ticks_ms, last counted ticks_ms, recent rssi list] of the candidate
+DAC_SELECT_RSSI = -30          # a Tilt heard stronger than this (held against the Pico) becomes the DAC Tilt...
+DAC_SELECT_COUNT = 3           # ...after this many strong readings in a row...
+DAC_SELECT_WINDOW_S = 30       # ...within this many seconds
+DAC_SELECT_GAP_MS = 1500       # strong readings closer together than this count as one
+DAC_LED_FLASH_MS = 150         # LED flash on each counted strong reading
+dac_strong = None              # [mac, first counted ticks_ms, last counted ticks_ms, count] of the current candidate
+dac_led_off_ms = None          # ticks_ms when the current LED flash ends
 DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
 DAC_BEACON_S = 60              # how long the confirmation beacon replaces the normal one
 DAC_LOG_INTERVAL = '15'        # minutes, for the local-log config file created for the DAC Tilt
@@ -403,41 +405,44 @@ def update_tilt_list(uuid, mac, major, minor, tx_power, rssi):
   tiltScanList.append({ "uuid" : uuid, "mac" : mac, "major" : major, "minor" : minor, "tx_power" : tx_power, "rssi" : rssi, "timestamp" : now })
 
 def note_dac_candidate(uuid, mac, minor, rssi):
-  # Called for every Tilt advertisement. A Tilt resting near the Pico can spike above -30 dBm every
-  # third advertisement or so, while one held against the Pico reads around -25 to -32. So: a reading
-  # above DAC_SELECT_RSSI starts tracking that Tilt; from then on every reading counts (weak ones too),
-  # and once the average of the last DAC_SELECT_READINGS is above DAC_SELECT_RSSI it is selected.
-  # Readings closer together than DAC_SELECT_GAP_MS count once (one strong moment can arrive as several
-  # reports). Tracking stops after DAC_SELECT_WINDOW_S without a strong reading.
-  # Holding a Tilt against the Pico selects it in about 10-15 s.
+  # Called for every Tilt advertisement. A Tilt is selected after DAC_SELECT_COUNT readings in a
+  # row above DAC_SELECT_RSSI (any weaker reading from it resets the count) within
+  # DAC_SELECT_WINDOW_S. Readings closer together than DAC_SELECT_GAP_MS count once: one strong
+  # moment can arrive as several reports and would otherwise fill the count by itself.
+  # Each counted strong reading gives a short LED flash, so the user can see it working.
   # File writes and beacon changes happen later in dac_loop().
   global dac_pending, dac_strong
   now = time.ticks_ms()
-  strong = rssi > DAC_SELECT_RSSI
-  if dac_strong is None or dac_strong[0] != mac:
-      if not strong:
-          return
-      dac_strong = [mac, now, now, [rssi]]   # [mac, last strong ms, last counted ms, recent rssi]
-  else:
-      if time.ticks_diff(now, dac_strong[2]) < DAC_SELECT_GAP_MS:
-          return
-      if not strong and time.ticks_diff(now, dac_strong[1]) > DAC_SELECT_WINDOW_S * 1000:
-          dac_strong = None
-          return
-      dac_strong[2] = now
-      if strong:
-          dac_strong[1] = now
-      readings = dac_strong[3]
-      readings.append(rssi)
-      if len(readings) > DAC_SELECT_READINGS:
-          readings.pop(0)
-  readings = dac_strong[3]
-  avg = sum(readings) / len(readings)
-  selected = len(readings) >= DAC_SELECT_READINGS and avg > DAC_SELECT_RSSI
-  if strong or selected:  # (weak readings of a tracked Tilt aren't printed: a resting one is tracked constantly)
-      print('DAC candidate ' + tilt_color_name(uuid, minor) + ' ' + str(rssi) + ' dBm, avg ' + str(round(avg, 1)) + ' of last ' + str(len(readings)) + ('  -> selected' if selected else ''))
-  if selected:
-      dac_pending = (mac, uuid, minor)   # keeps confirming (and extending the beacon) while it's held
+  if rssi > DAC_SELECT_RSSI:
+      if dac_strong is not None and dac_strong[0] == mac and time.ticks_diff(now, dac_strong[1]) <= DAC_SELECT_WINDOW_S * 1000:
+          if time.ticks_diff(now, dac_strong[2]) < DAC_SELECT_GAP_MS:
+              return
+          dac_strong[2] = now
+          dac_strong[3] += 1
+      else:
+          dac_strong = [mac, now, now, 1]   # [mac, first counted ms, last counted ms, count]
+      dac_led_flash()
+      print('DAC candidate ' + tilt_color_name(uuid, minor) + ' ' + str(rssi) + ' dBm (' + str(min(dac_strong[3], DAC_SELECT_COUNT)) + '/' + str(DAC_SELECT_COUNT) + ')')
+      if dac_strong[3] >= DAC_SELECT_COUNT:
+          dac_pending = (mac, uuid, minor)
+          dac_strong[1] = now          # keep confirming (and extending the beacon) while it's held
+          dac_strong[3] = DAC_SELECT_COUNT - 1
+  elif dac_strong is not None and dac_strong[0] == mac:
+      dac_strong = None
+
+def dac_led_flash():
+  # Short LED flash; dac_led_task() turns it off again
+  global dac_led_off_ms
+  led.value(1)
+  dac_led_off_ms = time.ticks_add(time.ticks_ms(), DAC_LED_FLASH_MS)
+
+async def dac_led_task():
+  global dac_led_off_ms
+  while True:
+      if dac_led_off_ms is not None and time.ticks_diff(time.ticks_ms(), dac_led_off_ms) >= 0:
+          dac_led_off_ms = None
+          led.value(0)
+      await asyncio.sleep_ms(50)
 
 def parse_tilt_adv(result):
   # Record a Tilt advertisement; returns False if this isn't one
@@ -1543,6 +1548,7 @@ async def main():
     dac_load_target()
     dac_init_device()
     asyncio.create_task(dac_loop())
+    asyncio.create_task(dac_led_task())
     asyncio.create_task(offline_logging_loop())
     try:
         with open('wifi.json', 'r') as f:
