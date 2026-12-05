@@ -140,7 +140,7 @@ DAC_SELECT_BOOT_S = 120        # the DAC Tilt can only be changed this long afte
 dac_boot_ms = time.ticks_ms()  # when this boot started
 dac_select_open = True         # still within DAC_SELECT_BOOT_S of boot, or no DAC Tilt chosen yet
 dac_strong = None              # [mac, first counted ticks_ms, last counted ticks_ms, count] of the current candidate
-dac_led_off_ms = None          # ticks_ms when the current LED flash ends
+dac_led_steps = []             # pending (ticks_ms, LED value) steps of the current flash pattern
 DAC_BEACON_MAJOR = 998         # confirmation beacon: major 998, minor = color number (1 RED .. 8 PINK, +10 for HD)
 DAC_BEACON_S = 60              # how long the confirmation beacon replaces the normal one
 DAC_LOG_INTERVAL = '15'        # minutes, for the local-log config file created for the DAC Tilt
@@ -436,19 +436,26 @@ def note_dac_candidate(uuid, mac, minor, rssi):
   elif dac_strong is not None and dac_strong[0] == mac:
       dac_strong = None
 
-def dac_led_flash():
-  # Short LED flash; dac_led_task() turns it off again
-  global dac_led_off_ms
-  led.value(1)
-  dac_led_off_ms = time.ticks_add(time.ticks_ms(), DAC_LED_FLASH_MS)
+def dac_led_flash(times=1, on_ms=DAC_LED_FLASH_MS, off_ms=0):
+  # LED flash(es), played by dac_led_task(): one short flash per strong reading, three quick
+  # flashes when a Tilt has been selected
+  global dac_led_steps
+  now = time.ticks_ms()
+  steps = []
+  t = 0
+  for _ in range(times):
+      steps.append((time.ticks_add(now, t), 1))
+      t += on_ms
+      steps.append((time.ticks_add(now, t), 0))
+      t += off_ms
+  dac_led_steps = steps
 
 async def dac_led_task():
-  global dac_led_off_ms
+  global dac_led_steps
   while True:
-      if dac_led_off_ms is not None and time.ticks_diff(time.ticks_ms(), dac_led_off_ms) >= 0:
-          dac_led_off_ms = None
-          led.value(0)
-      await asyncio.sleep_ms(50)
+      while dac_led_steps and time.ticks_diff(time.ticks_ms(), dac_led_steps[0][0]) >= 0:
+          led.value(dac_led_steps.pop(0)[1])
+      await asyncio.sleep_ms(20)
 
 def parse_tilt_adv(result):
   # Record a Tilt advertisement; returns False if this isn't one
@@ -831,6 +838,7 @@ def dac_select(mac, uuid, minor):
     else:
         beacon_due = dac_beacon_until is None  # same Tilt again: re-show the color if it's not showing
     if beacon_due:
+        dac_led_flash(3, 100, 100)  # selected: three quick flashes
         try:
             beacon.showTemporary(DAC_BEACON_MAJOR, dac_beacon_minor(color))
             print('DAC confirmation beacon: ' + str(DAC_BEACON_MAJOR) + '/' + str(dac_beacon_minor(color)))
