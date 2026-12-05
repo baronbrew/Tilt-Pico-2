@@ -131,7 +131,7 @@ DAC_I2C_ID = 0                 # I2C0 on GP4 (SDA, pin 6) / GP5 (SCL, pin 7)
 DAC_I2C_SDA = 4
 DAC_I2C_SCL = 5
 DAC_SELECT_RSSI = -28          # a Tilt heard at this strength or stronger (held against the Pico) becomes the DAC Tilt...
-DAC_SELECT_COUNT = 3           # ...after this many strong readings in a row...
+DAC_SELECT_COUNT = 1           # ...after this many strong readings in a row (1: the first one; keep other Tilts away at boot)...
 DAC_SELECT_WINDOW_S = 30       # ...within this many seconds
 DAC_SELECT_GAP_MS = 1500       # strong readings closer together than this count as one
 DAC_LED_FLASH_MS = 150         # LED flash on each counted strong reading
@@ -409,7 +409,7 @@ def update_tilt_list(uuid, mac, major, minor, tx_power, rssi):
   tiltScanList.append({ "uuid" : uuid, "mac" : mac, "major" : major, "minor" : minor, "tx_power" : tx_power, "rssi" : rssi, "timestamp" : now })
 
 def note_dac_candidate(uuid, mac, minor, rssi):
-  # Called for every Tilt advertisement. A Tilt is selected after DAC_SELECT_COUNT readings in a
+  # Called for every Tilt advertisement. A Tilt is selected after DAC_SELECT_COUNT reading(s) in a
   # row at or above DAC_SELECT_RSSI (any weaker reading from it resets the count) within
   # DAC_SELECT_WINDOW_S. Readings closer together than DAC_SELECT_GAP_MS count once: one strong
   # moment can arrive as several reports and would otherwise fill the count by itself.
