@@ -55,9 +55,10 @@ class DAC2:
                 except Exception:
                     pass
 
-    def set_mv(self, channel, mv):
+    def set_mv(self, channel, mv, raw=False):
+        # raw=True: no trim, for measuring the unit (see /DAC-test-output in main.py)
         mv = clamp_mv(mv)
-        gain, offset = self.trim[channel]
+        gain, offset = (1.0, 0.0) if raw else self.trim[channel]
         raw_mv = clamp_mv((mv - offset) / gain)
         code = int(raw_mv * MAX_CODE / FULL_SCALE_MV + 0.5)
         word = code << 1

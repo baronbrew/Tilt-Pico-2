@@ -12,6 +12,9 @@ Files already on the Pico (wifi.json, config-*.json, DAC.json, log.csv) are left
 Don't upload main.py from MicroPico afterwards: it would replace the one-line stub.
 
 Firmware builds are unaffected: there main.py is frozen into flash.
+The Pico must be running stock MicroPython: on a Tilt Pico firmware the frozen main.py runs in
+place of the one on the filesystem, so the deployed app never starts. Flash stock MicroPython
+1.29 first, or rebuild the firmware instead.
 
 Setup (once):  pip install mpremote mpy-cross==1.29.0.post2
   (mpy-cross must match the MicroPython version on the Pico: 1.29 here)

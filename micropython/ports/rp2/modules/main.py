@@ -155,6 +155,14 @@ dac_last_reading = None        # (timestamp, major, minor) last written to the D
 dac_beacon_until = None        # ticks_ms when the confirmation beacon ends
 dac_status = {}                # served at /dac
 dac_printed = None             # (temp, sg) last printed to the console
+# Per-unit gain: /DAC-test-output?mv=2000 (then 8000) holds V0 and V1 at that level with no trim; a meter
+# reading of each is sent to /DAC-set-gain, which works out "trim" for DAC.json once a channel has both
+DAC_GAIN_POINTS = (2000, 8000) # test levels, mV
+DAC_GAIN_KEYS = (('temp-v0-2000', 'temp-v0-8000'), ('sg-v1-2000', 'sg-v1-8000'))  # V0, V1 (any case)
+DAC_TEST_S = 600               # test output returns to normal after this long if not turned off
+dac_test_mv = None             # level held by /DAC-test-output; None = normal output
+dac_test_until = None          # ticks_ms when the test output ends
+dac_gain_readings = {}         # readings (mV) waiting for the other point of their channel
 main_logging_active = False    # the main loop's loggingController() is running (Wi-Fi up)
 OFFLINE_LOG_CHECK_S = 30       # how often offline_logging_loop() checks for logs due
 
@@ -828,11 +836,7 @@ def dac_select(mac, uuid, minor):
         print('DAC Tilt is now ' + color + ' (' + mac + ')')
         dac_target['color'] = color   # update in place: keeps the unit's "trim"
         dac_target['mac'] = mac
-        try:
-            with open(DAC_FILE, 'w') as f:
-                f.write(ujson.dumps(dac_target))
-        except OSError as e:
-            print('Could not save ' + DAC_FILE + ': ' + str(e))
+        dac_save_target()
         dac_ensure_local_log(mac, color)
         dac_invalidate_calibration()
         beacon_due = True
@@ -847,6 +851,123 @@ def dac_select(mac, uuid, minor):
             print('Could not show DAC beacon: ' + str(e))
     # Keep showing it while the Tilt stays close, then for DAC_BEACON_S after it is moved away
     dac_beacon_until = time.ticks_add(time.ticks_ms(), DAC_BEACON_S * 1000)
+
+def dac_save_target():
+    try:
+        with open(DAC_FILE, 'w') as f:
+            f.write(ujson.dumps(dac_target))
+        return True
+    except OSError as e:
+        print('Could not save ' + DAC_FILE + ': ' + str(e))
+        return False
+
+def dac_current_trim():
+    # [[gain, offset_mv] V0, [gain, offset_mv] V1] from DAC.json; no trim = [1, 0]
+    trim = [[1.0, 0.0], [1.0, 0.0]]
+    saved = dac_target.get('trim') or []
+    for ch in (0, 1):
+        try:
+            trim[ch] = [float(saved[ch][0]), float(saved[ch][1])]
+        except Exception:
+            pass
+    return trim
+
+def dac_test_output(level):
+    # /DAC-test-output?mv=2000|8000|off: hold V0 and V1 at a fixed level with no trim applied, so a
+    # meter reading of each can be sent to /DAC-set-gain. Ends with mv=off or after DAC_TEST_S.
+    global dac_test_mv, dac_test_until
+    if level is None or level is False or str(level).lower() == 'off':
+        dac_end_test()
+        return {'result': 'Success: test output off, normal output resumed'}
+    if dac_dev is None:
+        return {'result': 'Error: DAC unit not found'}
+    try:
+        mv = float(level)
+    except ValueError:
+        return {'result': 'Error: mv must be millivolts (0-10000) or off'}
+    if not 0 <= mv <= 10000:
+        return {'result': 'Error: mv must be millivolts (0-10000) or off'}
+    dac_dev.set_mv(0, mv, True)
+    dac_dev.set_mv(1, mv, True)
+    dac_test_mv = mv
+    dac_test_until = time.ticks_add(time.ticks_ms(), DAC_TEST_S * 1000)
+    print('DAC test output: V0 and V1 at ' + str(mv) + ' mV, no trim')
+    return {'result': 'Success: V0 and V1 held at ' + str(mv) + ' mV (no trim) for up to ' + str(DAC_TEST_S) + ' s', 'test_mv': mv}
+
+def dac_end_test():
+    global dac_test_mv, dac_test_until
+    if dac_test_until is not None:
+        dac_test_mv = None
+        dac_test_until = None
+        dac_invalidate_calibration()  # rewrite the outputs from the DAC Tilt's next reading
+        print('DAC test output off')
+
+def dac_parse_reading(value):
+    # Meter reading in volts (2.026) or millivolts (2026): outputs are 0-10 V, so under 20 means volts
+    mv = float(value)
+    if mv < 20:
+        mv *= 1000
+    return mv
+
+def dac_set_gain(params):
+    # /DAC-set-gain?temp-v0-2000=..&temp-v0-8000=..&SG-v1-2000=..&SG-v1-8000=..
+    # Readings are of the /DAC-test-output levels. A channel's trim is worked out and saved once both of
+    # its readings have arrived, in one request or two; V0 and V1 can be done at separate times.
+    # reset=v0|v1|all removes the trim.
+    global dac_target
+    args = {}
+    for key in params:
+        args[key.lower()] = params[key]
+    trim = dac_current_trim()
+    updated = []
+    errors = []
+    reset = str(args.get('reset', '')).lower()
+    if reset in ('v0', 'v1', 'all'):
+        for ch in (0, 1):
+            if reset in ('v%d' % ch, 'all'):
+                trim[ch] = [1.0, 0.0]
+                updated.append('V%d reset' % ch)
+                for key in DAC_GAIN_KEYS[ch]:
+                    dac_gain_readings.pop(key, None)
+    for ch in (0, 1):
+        for key in DAC_GAIN_KEYS[ch]:
+            if key in args:
+                try:
+                    dac_gain_readings[key] = dac_parse_reading(args[key])
+                except (ValueError, TypeError):
+                    errors.append(key + ': not a number')
+        lo_key, hi_key = DAC_GAIN_KEYS[ch]
+        if lo_key in dac_gain_readings and hi_key in dac_gain_readings:
+            lo = dac_gain_readings.pop(lo_key)
+            hi = dac_gain_readings.pop(hi_key)
+            gain = (hi - lo) / (DAC_GAIN_POINTS[1] - DAC_GAIN_POINTS[0])
+            offset = lo - gain * DAC_GAIN_POINTS[0]
+            if not 0.8 < gain < 1.2 or abs(offset) > 500:
+                errors.append('V%d: readings %s and %s mV give gain %s, offset %s mV: out of range, not saved' % (ch, lo, hi, round(gain, 5), round(offset, 2)))
+                continue
+            trim[ch] = [round(gain, 5), round(offset, 2)]
+            updated.append('V%d' % ch)
+    if updated:
+        dac_target['trim'] = trim
+        if not dac_save_target():
+            errors.append('could not save ' + DAC_FILE)
+        if dac_dev is not None:
+            dac_dev.set_trim(trim)
+        dac_invalidate_calibration()  # rewrite the outputs with the new trim
+        print('DAC trim ' + ', '.join(updated) + ': ' + str(trim))
+    if errors:
+        result = 'Error: ' + '; '.join(errors)
+    elif updated:
+        result = 'Success: ' + ', '.join(updated) + ' updated'
+    elif dac_gain_readings:
+        result = 'Success: reading saved, waiting for the other point'
+    else:
+        result = 'Error: no readings given'
+    return {'result': result, 'updated': updated, 'trim': trim,
+            'waiting_for': [k for ch in (0, 1) for k in DAC_GAIN_KEYS[ch]
+                            if (DAC_GAIN_KEYS[ch][0] in dac_gain_readings) != (DAC_GAIN_KEYS[ch][1] in dac_gain_readings)
+                            and k not in dac_gain_readings],
+            'test_mv': dac_test_mv}
 
 def dac_load_calibration():
     # Calibration points for the DAC Tilt from its config file (matched by MAC); empty = raw values
@@ -869,7 +990,7 @@ def apply_cal(measured_points, actual_points, value):
 def dac_update_output():
     global dac_cal, dac_last_reading, dac_status
     mac = dac_target.get('mac')
-    if mac is None:
+    if mac is None or dac_test_until is not None:  # no DAC Tilt, or /DAC-test-output holding the outputs
         return
     entry = None
     for t in tiltScanList:
@@ -928,6 +1049,8 @@ async def dac_loop():
                 dac_select(mac, uuid, minor)
                 dac_close_select_window()  # one Tilt per boot
             dac_check_select_window()
+            if dac_test_until is not None and time.ticks_diff(time.ticks_ms(), dac_test_until) >= 0:
+                dac_end_test()
             dac_update_output()
             if dac_beacon_until is not None and time.ticks_diff(time.ticks_ms(), dac_beacon_until) >= 0:
                 dac_beacon_until = None
@@ -1064,7 +1187,13 @@ async def handle_request(reader, writer):
             status['selection_open'] = dac_select_open  # False: reboot the Pico to change the DAC Tilt
             if dac_dev is not None:
                 status['dac_i2c_address'] = hex(dac_dev.addr)
+            status['trim'] = dac_current_trim()
+            status['test_mv'] = dac_test_mv  # not None: /DAC-test-output is holding the outputs
             response_builder.set_body_from_dict(status)
+        elif request.url_match('/DAC-test-output'):
+            response_builder.set_body_from_dict(dac_test_output((getattr(request, 'query_params', None) or {}).get('mv')))
+        elif request.url_match('/DAC-set-gain'):
+            response_builder.set_body_from_dict(dac_set_gain(getattr(request, 'query_params', None) or {}))
         elif request.url_match('/lastlogged'):
             response_builder.set_body_from_dict(lastLogged)
         elif request.url_match('/remove_config_file'):
