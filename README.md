@@ -86,9 +86,9 @@ other board by running steps 3 and 4 again with the other `BOARD`; each board ge
 folder.
 
 - **Use a plain MicroPython checkout.** `manifest.py` freezes the app straight from
-  `micropython/tilt_pico_app` in this repository, so don't copy the app files into
-  `micropython/ports/rp2/modules`. If copies are there too, the build fails with "redefinition"
-  errors.
+  `micropython/tilt_pico_app` in this repository, so don't copy the app files into MicroPython's
+  own `~/micropython/ports/rp2/modules` folder. If copies are there too, the build fails with
+  "redefinition" errors.
 - **Updating MicroPython:** `cd ~/micropython && git pull`, then run steps 3 and 4 again. If the
   build fails after an update, delete the `build-$BOARD` folder and rebuild.
 
